@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Motion camera</title>
+  <style>
+    body   { margin: 0; background: black; color: white; font-family: sans-serif; text-align: center; }
+    canvas { max-width: 100%; max-height: 90vh; }
+  </style>
+</head>
+<body>
+  <canvas id="screen"></canvas>
+  <p id="message">Waiting for the camera...</p>
+
+  <script>
+    const canvas  = document.getElementById("screen");
+    const message = document.getElementById("message");
+    const pen     = canvas.getContext("2d");          // the tool that draws on the canvas
+    const video   = document.createElement("video");  // receives the camera, never shown itself
+    video.muted = true;
+    video.playsInline = true;                         // stops iPhones from going full screen
+
+    async function start() {
+      // Ask permission. "environment" = the back camera, if there is one
+      video.srcObject = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "environment", width: 640, height: 480 }
+      });
+      await video.play();
+      canvas.width  = video.videoWidth;
+      canvas.height = video.videoHeight;
+      message.textContent = "";
+      drawFrame();
+    }
+
+    function drawFrame() {
+      pen.drawImage(video, 0, 0, canvas.width, canvas.height);  // copy one camera frame
+      // Step 2 will change the pixels here
+      requestAnimationFrame(drawFrame);               // call me again at the next screen refresh
+    }
+
+    start().catch(error => { message.textContent = "No camera: " + error.message; });
+  </script>
+</body>
+</html>
