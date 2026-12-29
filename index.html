@@ -5,21 +5,184 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Motion camera</title>
   <style>
-    body   { margin: 0; background: black; color: white; font-family: sans-serif; text-align: center; }
-    canvas { max-width: 100%; max-height: 90vh; }
+    body   { margin: 0; background: black; color: white; font: 16px sans-serif; text-align: center; }
+    canvas { max-width: 100%; max-height: 70vh; }
+    button { font-size: 16px; padding: 12px 16px; margin: 4px; border: 0; border-radius: 8px; background: #333; color: white; }
+    button.on { background: white; color: black; }
+    label  { display: block; margin: 12px; }
+    input  { width: 50%; vertical-align: middle; }
   </style>
 </head>
 <body>
   <canvas id="screen"></canvas>
   <p id="message">Waiting for the camera...</p>
+  <div>
+    <button data-mode="motion" class="on">Motion</button>
+    <button data-mode="still">Still</button>
+    <button data-mode="speed">Speed</button>
+  </div>
+  <label>Trail <input id="trail" type="range" min="0" max="5" step="0.1" value="1"></label>
+  <label>Gap <input id="gap" type="range" min="0" max="1" step="0.1" value="0"></label>
 
   <script>
+    // Numbers to play with
+    const MIN_CHANGE = 15;    // ignore brightness changes smaller than this (camera noise)
+    const MEMORY     = 0.03;  // still mode: smaller = must stay still longer to appear
+    const MAX_SPEED  = 28;    // speed mode: this many pixels per frame is full red
+    const TILE       = 16;    // speed mode: size of the squares we track
+    const REACH      = 28;    // speed mode: how far to search for each square
+
     const canvas  = document.getElementById("screen");
     const message = document.getElementById("message");
-    const pen     = canvas.getContext("2d");          // the tool that draws on the canvas
+    const trail   = document.getElementById("trail");
+    const gap     = document.getElementById("gap");
+    const buttons = document.querySelectorAll("button");
+    const pen     = canvas.getContext("2d", { willReadFrequently: true });
     const video   = document.createElement("video");  // receives the camera, never shown itself
     video.muted = true;
     video.playsInline = true;                         // stops iPhones from going full screen
+
+    let mode = "motion";
+    let width = 0, height = 0;
+    let current, previous;            // brightness of each pixel, now and one frame ago
+    let average, ghosts, picture;     // red, green, blue for each pixel
+    let firstFrame, lastTime, lastStamp;
+
+    // ---------- Setup: like calling malloc once we know the picture size ----------
+    function setSize() {
+      width  = canvas.width  = video.videoWidth;
+      height = canvas.height = video.videoHeight;
+      const n = width * height;
+      current  = new Uint8Array(n);             // Uint8 = unsigned char
+      previous = new Uint8Array(n);
+      average  = new Float32Array(n * 3);
+      ghosts   = new Float32Array(n * 3);
+      picture  = new Uint8ClampedArray(n * 3);  // "clamped" = stops at 0 and 255, no wrap-around
+      firstFrame = true;
+    }
+
+    // ---------- The three modes: each one fills picture[] ----------
+    function onlyMotion() {
+      for (let i = 0; i < current.length; i++) {
+        let change = Math.abs(current[i] - previous[i]);
+        if (change < MIN_CHANGE) change = 0;
+        picture[3*i] = picture[3*i + 1] = picture[3*i + 2] = change;
+      }
+    }
+
+    function onlyStill() {
+      picture.set(average);
+    }
+
+    function colourBySpeed() {
+      picture.fill(0);
+      for (let y = 0; y + TILE <= height; y += TILE) {
+        for (let x = 0; x + TILE <= width; x += TILE) {
+          const speed = tileSpeed(x, y);
+          if (speed > 0) paintTile(x, y, speed);
+        }
+      }
+    }
+
+    // How different is this tile from the previous frame, dx and dy pixels away?
+    // Checks every 4th pixel, and gives up early once it is worse than the best so far.
+    function difference(x, y, dx, dy, best) {
+      let sum = 0;
+      for (let j = 0; j < TILE && sum < best; j += 4)
+        for (let i = 0; i < TILE; i += 4)
+          sum += Math.abs(current[(y+j) * width + x+i] - previous[(y+j+dy) * width + x+i+dx]);
+      return sum;
+    }
+
+    // Find where this tile was one frame ago. The distance it travelled is its speed.
+    function tileSpeed(x, y) {
+      const samples = (TILE / 4) * (TILE / 4);
+      let best = difference(x, y, 0, 0, Infinity);
+      if (best / samples < MIN_CHANGE / 2) return 0;    // barely changed, so it is still
+      let speed = 1;                                    // changed, but moved less than one step
+      for (let dy = -REACH; dy <= REACH; dy += 4) {
+        if (y + dy < 0 || y + dy + TILE > height) continue;
+        for (let dx = -REACH; dx <= REACH; dx += 4) {
+          if (x + dx < 0 || x + dx + TILE > width) continue;
+          const distance = Math.hypot(dx, dy);
+          const score = difference(x, y, dx, dy, best) + distance;  // on a tie, prefer the nearest
+          if (score < best) { best = score; speed = Math.max(distance, 1); }
+        }
+      }
+      return speed;
+    }
+
+    function paintTile(x, y, speed) {
+      const s = Math.min(speed / MAX_SPEED, 1);     // 0 = slow (blue), 1 = fast (red)
+      const red   = 255 * (1.5 - Math.abs(4*s - 3));
+      const green = 255 * (1.5 - Math.abs(4*s - 2));
+      const blue  = 255 * (1.5 - Math.abs(4*s - 1));
+      for (let j = 0; j < TILE; j++) {
+        for (let i = 0; i < TILE; i++) {
+          const p = 3 * ((y+j) * width + x+i);
+          picture[p] = red; picture[p + 1] = green; picture[p + 2] = blue;
+        }
+      }
+    }
+
+    // ---------- Onion skin: fade the old ghosts, lay the new picture over them ----------
+    function addTrails(now) {
+      const seconds = Number(trail.value);
+      if (seconds === 0) { ghosts.fill(0); return; }
+      const fade  = Math.pow(0.05, (now - lastTime) / 1000 / seconds);  // 5% left at the end
+      const stamp = now - lastStamp >= gap.value * 1000;                // time for a new ghost?
+      for (let i = 0; i < picture.length; i++) {
+        ghosts[i] *= fade;
+        if (ghosts[i] > picture[i]) picture[i] = ghosts[i];             // keep the brighter one
+        else if (stamp) ghosts[i] = picture[i];
+      }
+      if (stamp) lastStamp = now;
+    }
+
+    // ---------- Runs once for every new camera frame ----------
+    function drawFrame(now) {
+      if (video.videoWidth !== width || video.videoHeight !== height) setSize();  // phone turned
+      pen.drawImage(video, 0, 0, width, height);
+      const image = pen.getImageData(0, 0, width, height);
+      const px = image.data;                        // red, green, blue, alpha, red, green...
+
+      if (firstFrame) lastTime = lastStamp = now;
+      const memory = firstFrame ? 1 : MEMORY;       // the first frame fills the average at once
+      for (let i = 0; i < current.length; i++) {
+        const r = px[4*i], g = px[4*i + 1], b = px[4*i + 2];
+        current[i] = 0.299*r + 0.587*g + 0.114*b;   // eyes are most sensitive to green
+        average[3*i]     += memory * (r - average[3*i]);
+        average[3*i + 1] += memory * (g - average[3*i + 1]);
+        average[3*i + 2] += memory * (b - average[3*i + 2]);
+      }
+      if (firstFrame) previous.set(current);
+      firstFrame = false;
+
+      if (mode === "motion") onlyMotion();
+      if (mode === "still")  onlyStill();
+      if (mode === "speed")  colourBySpeed();
+      if (mode !== "still")  addTrails(now);
+
+      for (let i = 0; i < current.length; i++) {    // copy picture[] to the screen
+        px[4*i]     = picture[3*i];
+        px[4*i + 1] = picture[3*i + 1];
+        px[4*i + 2] = picture[3*i + 2];
+      }
+      pen.putImageData(image, 0, 0);
+
+      [previous, current] = [current, previous];    // swap the two, like swapping pointers
+      lastTime = now;
+      video.requestVideoFrameCallback(drawFrame);   // call me again when a new frame arrives
+    }
+
+    // ---------- Buttons ----------
+    for (const button of buttons) {
+      button.onclick = () => {
+        mode = button.dataset.mode;
+        if (ghosts) ghosts.fill(0);                 // start clean in the new mode
+        for (const other of buttons) other.classList.toggle("on", other === button);
+      };
+    }
 
     async function start() {
       // Ask permission. "environment" = the back camera, if there is one
@@ -27,16 +190,8 @@
         video: { facingMode: "environment", width: 640, height: 480 }
       });
       await video.play();
-      canvas.width  = video.videoWidth;
-      canvas.height = video.videoHeight;
       message.textContent = "";
-      drawFrame();
-    }
-
-    function drawFrame() {
-      pen.drawImage(video, 0, 0, canvas.width, canvas.height);  // copy one camera frame
-      // Step 2 will change the pixels here
-      requestAnimationFrame(drawFrame);               // call me again at the next screen refresh
+      video.requestVideoFrameCallback(drawFrame);
     }
 
     start().catch(error => { message.textContent = "No camera: " + error.message; });
